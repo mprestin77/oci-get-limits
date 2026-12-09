@@ -11,6 +11,7 @@ Main script:
 - Lists OCI limits for one service, a configured set of services, or all services
 - Shows current `USED` values when available
 - Adds manual usage collection for selected services where the Limits API is incomplete
+- Includes configurable functional limits for Queue, Streaming, Notifications, and Streaming with Apache Kafka
 - Supports service filtering through a plain-text config file
 - Can export results to CSV
 - Supports semantic scope labels such as `PER_VCN`, `PER_LB`, and `PER_POLICY`
@@ -48,7 +49,7 @@ If you want stricter least privilege, grant `read` access only to the specific s
 
 - `get-limits-service-usage.py` - main script
 - `services.conf` - sample services file
-- `limits-settings.conf` - script settings file
+- [`limits-settings.conf`](limits-settings.conf) - override template for functional limits and other script settings
 
 ## Usage
 
@@ -156,9 +157,31 @@ faas
 
 ## Settings file format
 
-`--settings-file` expects a simple `KEY = VALUE` file.
+The script reads `limits-settings.conf` from the current directory by default. Use `--settings-file` to select a different file. Settings use one `KEY = VALUE` per line. Blank lines and lines starting with `#` are ignored.
 
-Settings from this file are used only for limits whose values are not exposed directly through the OCI Limits API.
+### Override a functional limit
+
+The [settings template](limits-settings.conf) lists the built-in defaults for Queue (`queue`), Streaming (`streaming`), Notifications (`notifications`), and Streaming with Apache Kafka (`oci-kafka`). Find the setting you want, remove its leading `#`, and enter the maximum to use in your report. Leave the other lines commented to use their defaults.
+
+Example overrides for all four services
+
+```ini
+QUEUE_STORAGE_PER_QUEUE_LIMIT = 3 GB
+STREAMING_MESSAGE_RETENTION_LIMIT = 5 days
+NOTIFICATIONS_EMAIL_DELIVERY_RATE_LIMIT = 15 msg/min
+OCI_KAFKA_STORAGE_PER_BROKER_LIMIT = 12 TB
+```
+
+Use a compatible unit when specifying a size, duration, or rate. A number without a unit inherits that setting's default unit. For example, `QUEUE_STORAGE_PER_QUEUE_LIMIT = 3` means `3 GB`. Use `Unlimited` for an uncapped setting.
+
+Run the report with your overrides
+
+```bash
+python3 get-limits-service-usage.py --service queue --region us-phoenix-1 \
+  --settings-file limits-settings.conf
+```
+
+An override changes the report's `MAX` and the denominator for `USED%` when OCI provides matching usage data. For example, one day of configured retention against a five-day maximum shows `20.0%`. If the Limits API returns a matching limit, its live value takes precedence. These settings affect reporting only.
 
 ## Flags
 
@@ -206,6 +229,7 @@ Columns:
 - `MAX`
 - `USED`
 - `USED%`
+- `FUNCTIONAL` shows `Yes` for functional defaults and overrides, and `No` for other rows.
 
 For some known limits, the script replaces OCI’s generic scope labels with semantic scopes such as:
 
@@ -277,40 +301,40 @@ python3 get-limits-service-usage.py --only-with-usage --services-file services.c
 
 ```text
 Region: us-ashburn-1
-SERVICE            LIMIT                                            SCOPE                                 MAX         USED    USED%
-------------------------------------------------------------------------------------------------------------------------------
-identity           free-domains-count                               GLOBAL                                 10            1    10.0%
-identity           policies-count                                   GLOBAL                                100           47    47.0%
-identity           policy-statements-per-compartment-chain-count    PER_COMPARTMENT_HIERARCHY             550          220    40.0%
-identity           statements-count                                 PER_POLICY                             50           25    50.0%
-compartments       compartment-count                                REGION                              1,000            8     0.8%
-vcn                dhcp-option-count                                PER_VCN                               300            1     0.3%
-vcn                drg-count                                        REGION                                  5            2    40.0%
-vcn                flow-log-config-count                            GLOBAL                                100            1     1.0%
-vcn                internet-gateway-count                           PER_VCN                                 1            1   100.0%
-vcn                nat-gateway-count                                PER_VCN                                 1            1   100.0%
-vcn                networksecuritygroups-count                      PER_VCN                             1,000            1     0.1%
-vcn                reserved-public-ip-count                         REGION                                 50            2     4.0%
-vcn                route-table-count                                PER_VCN                               300            5     1.7%
-vcn                security-list-count                              PER_VCN                               300            6     2.0%
-vcn                securityrules-per-networksecuritygroup-count     PER_NSG                               120            2     1.7%
-vcn                subnet-count                                     PER_VCN                               300            5     1.7%
-vcn                vcn-count                                        REGION                                 50            7    14.0%
-load-balancer      backend-sets-per-lb-count                        PER_LB                                 16            1     6.2%
-load-balancer      lb-100mbps-count                                 REGION                                300            3     1.0%
-load-balancer      listeners-per-lb-count                           PER_LB                                 16            1     6.2%
-faas               application-count                                REGION                                 20            1     5.0%
-faas               function-count                                   REGION                                500            1     0.2%
-compute            custom-image-count                               REGION                                500           10     2.0%
-compute            dense-io-e4-core-count                           ZyrR:US-ASHBURN-AD-1                2,000            8     0.4%
-compute            dense-io-e4-memory-count                         ZyrR:US-ASHBURN-AD-1               32,000          128     0.4%
-compute            standard-e4-core-count                           ZyrR:US-ASHBURN-AD-1                2,000           19     0.9%
-compute            standard-e4-memory-count                         ZyrR:US-ASHBURN-AD-1               32,000          195     0.6%
-compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-1                2,000           23     1.1%
-compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-2                2,000            1     0.1%
-compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-3                2,000            3     0.1%
-compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-1               24,000          316     1.3%
-compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-2               24,000           16     0.1%
-compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-3               24,000           44     0.2%
-compute            standard1-core-count-reservable                  ZyrR:US-ASHBURN-AD-1                2,000            1     0.1%
+SERVICE            LIMIT                                            SCOPE                                 MAX         USED    USED% FUNCTIONAL
+-----------------------------------------------------------------------------------------------------------------------------------------
+identity           free-domains-count                               GLOBAL                                 10            1    10.0%         No
+identity           policies-count                                   GLOBAL                                100           47    47.0%         No
+identity           policy-statements-per-compartment-chain-count    PER_COMPARTMENT_HIERARCHY             550          220    40.0%         No
+identity           statements-count                                 PER_POLICY                             50           25    50.0%         No
+compartments       compartment-count                                REGION                              1,000            8     0.8%         No
+vcn                dhcp-option-count                                PER_VCN                               300            1     0.3%         No
+vcn                drg-count                                        REGION                                  5            2    40.0%         No
+vcn                flow-log-config-count                            GLOBAL                                100            1     1.0%         No
+vcn                internet-gateway-count                           PER_VCN                                 1            1   100.0%         No
+vcn                nat-gateway-count                                PER_VCN                                 1            1   100.0%         No
+vcn                networksecuritygroups-count                      PER_VCN                             1,000            1     0.1%         No
+vcn                reserved-public-ip-count                         REGION                                 50            2     4.0%         No
+vcn                route-table-count                                PER_VCN                               300            5     1.7%         No
+vcn                security-list-count                              PER_VCN                               300            6     2.0%         No
+vcn                securityrules-per-networksecuritygroup-count     PER_NSG                               120            2     1.7%         No
+vcn                subnet-count                                     PER_VCN                               300            5     1.7%         No
+vcn                vcn-count                                        REGION                                 50            7    14.0%         No
+load-balancer      backend-sets-per-lb-count                        PER_LB                                 16            1     6.2%         No
+load-balancer      lb-100mbps-count                                 REGION                                300            3     1.0%         No
+load-balancer      listeners-per-lb-count                           PER_LB                                 16            1     6.2%         No
+faas               application-count                                REGION                                 20            1     5.0%         No
+faas               function-count                                   REGION                                500            1     0.2%         No
+compute            custom-image-count                               REGION                                500           10     2.0%         No
+compute            dense-io-e4-core-count                           ZyrR:US-ASHBURN-AD-1                2,000            8     0.4%         No
+compute            dense-io-e4-memory-count                         ZyrR:US-ASHBURN-AD-1               32,000          128     0.4%         No
+compute            standard-e4-core-count                           ZyrR:US-ASHBURN-AD-1                2,000           19     0.9%         No
+compute            standard-e4-memory-count                         ZyrR:US-ASHBURN-AD-1               32,000          195     0.6%         No
+compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-1                2,000           23     1.1%         No
+compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-2                2,000            1     0.1%         No
+compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-3                2,000            3     0.1%         No
+compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-1               24,000          316     1.3%         No
+compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-2               24,000           16     0.1%         No
+compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-3               24,000           44     0.2%         No
+compute            standard1-core-count-reservable                  ZyrR:US-ASHBURN-AD-1                2,000            1     0.1%         No
 ```

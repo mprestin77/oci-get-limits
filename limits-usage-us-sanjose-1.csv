@@ -1,0 +1,16 @@
+SERVICE,LIMIT,SCOPE,MAX,USED,USED%
+identity,free-domains-count,GLOBAL,10,1,10.0%
+identity,policies-count,GLOBAL,100,47,47.0%
+identity,policy-statements-per-compartment-hierarchy,PER_COMPARTMENT_HIERARCHY,500,220,44.0%
+identity,statements-count,PER_POLICY,50,25,50.0%
+vcn,dhcp-option-count,PER_VCN,300,1,0.3%
+vcn,drg-count,REGION,5,1,20.0%
+vcn,internet-gateway-count,PER_VCN,1,1,100.0%
+vcn,nat-gateway-count,PER_VCN,1,1,100.0%
+vcn,route-table-count,PER_VCN,300,2,0.7%
+vcn,security-list-count,PER_VCN,300,2,0.7%
+vcn,subnet-count,PER_VCN,300,2,0.7%
+vcn,vcn-count,REGION,50,1,2.0%
+compute,custom-image-count,REGION,500,1,0.2%
+compute,standard-e4-core-count,ZyrR:US-SANJOSE-1-AD-1,"2,000",4,0.2%
+compute,standard-e4-memory-count,ZyrR:US-SANJOSE-1-AD-1,"32,000",64,0.2%
