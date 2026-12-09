@@ -12,6 +12,7 @@ import argparse
 import csv
 import sys
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +21,106 @@ import oci
 DEFAULT_SCRIPT_SETTINGS = {
     "IDENTITY_DYNAMIC_GROUPS_LIMIT": 300,
     "IDENTITY_POLICY_STATEMENTS_PER_HIERARCHY_LIMIT": 500,
+}
+
+POLICY_STATEMENTS_CHAIN_LIMIT = "policy-statements-per-compartment-chain-count"
+POLICY_STATEMENTS_HIERARCHY_FALLBACK = "policy-statements-per-compartment-hierarchy"
+
+# Functional maxima published in the Queue overview. The Limits API supplies
+# the tenancy's queues-max-count separately.
+# https://docs.oracle.com/en-us/iaas/Content/queue/overview.htm#limits
+QUEUE_FUNCTIONAL_LIMITS = (
+    ("channels-per-queue", "PER_QUEUE", "256"),
+    ("consumer-groups-per-queue", "PER_QUEUE", "10"),
+    ("put-messages-request-size", "PER_REQUEST", "512 KB"),
+    ("put-messages-request-count", "PER_REQUEST", "20"),
+    ("get-messages-response-size", "PER_RESPONSE", "2 MB"),
+    ("get-messages-response-count", "PER_RESPONSE", "20"),
+    ("message-size", "PER_MESSAGE", "256 KB"),
+    ("in-flight-messages-per-queue", "PER_QUEUE", "100,000"),
+    ("messages-per-queue", "PER_QUEUE", "Unlimited"),
+    ("message-retention", "PER_QUEUE", "7 days"),
+    ("message-visibility-timeout", "PER_MESSAGE_OR_QUEUE", "12 hours"),
+    ("concurrent-get-requests", "PER_QUEUE", "1,000 req/s"),
+    ("message-operations-rate", "PER_API_PER_QUEUE", "1,000 req/s"),
+    ("ingress-data-rate", "PER_QUEUE", "10 MB/s"),
+    ("egress-data-rate", "PER_QUEUE", "10 MB/s"),
+    ("polling-timeout", "PER_REQUEST_OR_QUEUE", "30 seconds"),
+    ("stomp-throughput", "PER_STOMP_CONNECTION", "10 MB/s"),
+    ("storage-per-tenancy", "PER_TENANCY", "20 GB"),
+    ("storage-per-queue", "PER_QUEUE", "2 GB"),
+)
+
+# Streaming caps and API rate defaults published by Oracle. The regional
+# partition-count comes from OCI, and the stream count depends on that quota.
+# https://docs.oracle.com/en-us/iaas/Content/Streaming/Concepts/streamingoverview_topic-Limits_on_Streaming_Resources.htm
+# https://docs.oracle.com/en-us/iaas/Content/General/service-limits/default.htm
+# https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/streaming/stream/message/put.html
+STREAMING_FUNCTIONAL_LIMITS = (
+    ("stream-pool-count", "PER_TENANCY", "Unlimited"),
+    ("connect-harness-count", "PER_TENANCY", "Unlimited"),
+    ("message-retention", "PER_STREAM", "7 days"),
+    ("consumer-groups-per-stream", "PER_STREAM", "50"),
+    ("message-size", "PER_MESSAGE", "1 MiB"),
+    ("put-messages-request-size", "PER_REQUEST", "1 MiB"),
+    ("partition-write-rate", "PER_PARTITION", "1 MB/s"),
+    ("partition-read-rate", "PER_PARTITION", "2 MB/s"),
+    ("get-requests-per-consumer-group", "PER_PARTITION_PER_GROUP", "5 req/s"),
+    ("get-requests-across-consumer-groups", "PER_PARTITION", "250 req/s"),
+    ("kafka-sasl-handshake-rate", "API_DEFAULT", "500 req/s"),
+    ("kafka-metadata-rate", "API_DEFAULT", "500 req/s"),
+    ("kafka-heartbeat-rate", "API_DEFAULT", "5 req/s"),
+    ("kafka-offset-fetch-rate", "API_DEFAULT", "10 req/s"),
+    ("kafka-offset-commit-rate", "API_DEFAULT", "10 req/s"),
+    ("consumer-heartbeat-rate", "API_DEFAULT", "5 req/s"),
+    ("stream-create-rate", "API_DEFAULT", "5 req/s"),
+    ("stream-get-list-rate", "API_DEFAULT", "5 req/s"),
+    ("stream-update-rate", "API_DEFAULT", "5 req/s"),
+    ("stream-delete-rate", "API_DEFAULT", "5 req/s"),
+    ("stream-pool-create-rate", "API_DEFAULT", "5 req/s"),
+    ("stream-pool-get-list-rate", "API_DEFAULT", "5 req/s"),
+    ("stream-pool-update-rate", "API_DEFAULT", "5 req/s"),
+    ("stream-pool-delete-rate", "API_DEFAULT", "5 req/s"),
+    ("create-cursor-rate", "API_DEFAULT", "5 req/s"),
+    ("get-group-rate", "API_DEFAULT", "5 req/s"),
+    ("update-group-rate", "API_DEFAULT", "5 req/s"),
+    ("consumer-commit-rate", "API_DEFAULT", "5 req/s"),
+    ("create-group-cursor-rate", "API_DEFAULT", "5 req/s"),
+    ("connect-harness-create-rate", "API_DEFAULT", "5 req/s"),
+    ("connect-harness-get-list-rate", "API_DEFAULT", "5 req/s"),
+    ("connect-harness-update-rate", "API_DEFAULT", "5 req/s"),
+    ("connect-harness-delete-rate", "API_DEFAULT", "5 req/s"),
+)
+
+# https://docs.oracle.com/en-us/iaas/Content/Notification/Concepts/notificationoverview.htm
+NOTIFICATIONS_FUNCTIONAL_LIMITS = (
+    ("publish-message-size", "PER_REQUEST", "64 KB"),
+    ("publish-message-rate", "PER_TOPIC", "60 msg/min"),
+    ("email-delivery-rate", "PER_ENDPOINT", "10 msg/min"),
+    ("http-delivery-rate", "PER_ENDPOINT", "60 msg/min"),
+    ("functions-delivery-rate", "PER_ENDPOINT", "60 msg/min"),
+    ("slack-delivery-rate", "PER_ENDPOINT", "60 msg/min"),
+    ("sms-delivery-rate", "PER_ENDPOINT", "6 msg/min"),
+)
+
+DOCUMENTED_LIMITS_BY_SERVICE = {
+    "notifications": NOTIFICATIONS_FUNCTIONAL_LIMITS,
+    "queue": QUEUE_FUNCTIONAL_LIMITS,
+    "streaming": STREAMING_FUNCTIONAL_LIMITS,
+}
+
+# Numeric caps in the units returned by the collector, with display conversions.
+DOCUMENTED_USAGE_FORMATS = {
+    ("queue", "channels-per-queue"): (256, "", 1),
+    ("queue", "consumer-groups-per-queue"): (10, "", 1),
+    ("queue", "in-flight-messages-per-queue"): (100_000, "", 1),
+    ("queue", "message-retention"): (7 * 86_400, "days", 86_400),
+    ("queue", "message-visibility-timeout"): (12 * 3_600, "hours", 3_600),
+    ("queue", "polling-timeout"): (30, "seconds", 1),
+    ("queue", "storage-per-queue"): (2_000_000_000, "GB", 1_000_000_000),
+    ("queue", "ingress-data-rate"): (10_000_000, "MB/s", 1_000_000),
+    ("queue", "egress-data-rate"): (10_000_000, "MB/s", 1_000_000),
+    ("streaming", "message-retention"): (7 * 24, "days", 24),
 }
 
 
@@ -120,7 +221,7 @@ def format_number(value, limit_name=""):
 
 
 def percent_used(used, limit_value, limit_name=""):
-    if used is None or limit_value in (None, 0):
+    if used is None or limit_value is None or limit_value <= 0:
         return "N/A"
     return f"{(used / limit_value) * 100:.1f}%"
 
@@ -136,10 +237,10 @@ def safe_paged(callable_obj, *args, **kwargs):
         return []
 
 
-def create_client(client_class, config, signer=None):
+def create_client(client_class, config, signer=None, **kwargs):
     if signer is None:
-        return client_class(config)
-    return client_class(config, signer=signer)
+        return client_class(config, **kwargs)
+    return client_class(config, signer=signer, **kwargs)
 
 
 def bootstrap_region(region_text, default_region):
@@ -252,7 +353,7 @@ def parse_regions(region_text, default_region, identity_client=None, tenancy_id=
 
 
 def active_compartment_ids(identity_client, tenancy_id):
-    compartments = safe_paged(
+    compartments = paged(
         identity_client.list_compartments,
         tenancy_id,
         compartment_id_in_subtree=True,
@@ -396,7 +497,8 @@ def get_identity_manual_usage(identity_client, tenancy_id, compartment_ids):
                 )
             )
 
-    usage["policy-statements-per-compartment-hierarchy"] = max_hierarchy_statements
+    usage[POLICY_STATEMENTS_CHAIN_LIMIT] = max_hierarchy_statements
+    usage[POLICY_STATEMENTS_HIERARCHY_FALLBACK] = max_hierarchy_statements
     return usage
 
 
@@ -916,8 +1018,149 @@ def get_container_engine_manual_usage(config, compartment_ids, signer=None):
     }
 
 
+def read_usage_data(operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except (oci.exceptions.ServiceError, oci.exceptions.BaseRequestException):
+        return None
+
+
+def usage_inventory(operation, compartment_ids, pager=paged):
+    resources = []
+    for compartment_id in compartment_ids:
+        items = read_usage_data(pager, operation, compartment_id=compartment_id)
+        if items is None:
+            return None
+        resources.extend(items)
+    return exclude_states(dedupe_by_id(resources), "DELETED", "FAILED")
+
+
+def peak_usage(values):
+    if values and all(value is not None for value in values):
+        return max(values)
+    return None
+
+
+def get_queue_data_rates(config, queues, signer=None):
+    if not queues:
+        return {}
+
+    client = create_client(oci.monitoring.MonitoringClient, config, signer)
+    queue_ids_by_compartment = defaultdict(set)
+    for queue in queues:
+        queue_ids_by_compartment[queue.compartment_id].add(queue.id)
+
+    # Use completed one-minute buckets. The peak minute average is not a
+    # measurement of instantaneous throughput.
+    end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    start = end - timedelta(minutes=15)
+    usage = {}
+    for name, operation in (("ingress-data-rate", "PUT"), ("egress-data-rate", "GET")):
+        query = oci.monitoring.models.SummarizeMetricsDataDetails(
+            namespace="oci_queue",
+            query=f'RequestsThroughput[1m]{{operation="{operation}"}}.groupBy(resourceId).sum()',
+            start_time=start,
+            end_time=end,
+        )
+        rates = []
+        for compartment_id, queue_ids in queue_ids_by_compartment.items():
+            response = read_usage_data(client.summarize_metrics_data, compartment_id, query)
+            if response is None:
+                rates = []
+                break
+            rates.extend(
+                point.value / 60
+                for series in response.data
+                if series.dimensions.get("resourceId") in queue_ids
+                for point in series.aggregated_datapoints
+                if point.value is not None
+            )
+        usage[name] = peak_usage(rates)
+    return usage
+
+
+def get_queue_manual_usage(config, compartment_ids, signer=None):
+    admin = create_client(oci.queue.QueueAdminClient, config, signer)
+    queues = usage_inventory(admin.list_queues, compartment_ids, pager=paged_response_items)
+    if queues is None:
+        return {}
+
+    usage = {"queues-max-count": len(queues)}
+    active_queues = [queue for queue in queues if state_upper(queue) in {"ACTIVE", "UPDATING"}]
+    list_groups = getattr(admin, "list_consumer_groups", None)
+    message_clients = {}
+    samples = defaultdict(list)
+    for queue in active_queues:
+        detail = read_usage_data(admin.get_queue, queue.id)
+        settings = detail.data if detail is not None else None
+        samples["message-retention"].append(getattr(settings, "retention_in_seconds", None))
+        samples["message-visibility-timeout"].append(getattr(settings, "visibility_in_seconds", None))
+        samples["polling-timeout"].append(getattr(settings, "timeout_in_seconds", None))
+
+        if list_groups is not None:
+            groups = read_usage_data(paged_response_items, list_groups, queue_id=queue.id)
+            count = len(exclude_states(groups, "DELETED", "FAILED")) if groups is not None else None
+            samples["consumer-groups-per-queue"].append(count)
+
+        endpoint = getattr(settings, "messages_endpoint", None) or getattr(queue, "messages_endpoint", None)
+        stats = None
+        channels = None
+        if endpoint:
+            if endpoint not in message_clients:
+                message_clients[endpoint] = create_client(
+                    oci.queue.QueueClient, config, signer, service_endpoint=endpoint
+                )
+            client = message_clients[endpoint]
+            response = read_usage_data(client.get_stats, queue.id)
+            stats = response.data.queue if response is not None else None
+            channels = read_usage_data(paged_response_items, client.list_channels, queue.id)
+
+        in_flight = getattr(stats, "in_flight_messages", None)
+        visible = getattr(stats, "visible_messages", None)
+        samples["channels-per-queue"].append(len(set(channels)) if channels is not None else None)
+        samples["in-flight-messages-per-queue"].append(in_flight)
+        samples["messages-per-queue"].append(
+            visible + in_flight if visible is not None and in_flight is not None else None
+        )
+        samples["storage-per-queue"].append(getattr(stats, "size_in_bytes", None))
+
+    usage.update({name: peak_usage(values) for name, values in samples.items()})
+    usage.update(get_queue_data_rates(config, active_queues, signer))
+    return usage
+
+
+def get_streaming_manual_usage(config, compartment_ids, signer=None):
+    client = create_client(oci.streaming.StreamAdminClient, config, signer)
+    usage = {}
+    streams = usage_inventory(client.list_streams, compartment_ids)
+    if streams is not None:
+        partitions = [stream.partitions for stream in streams]
+        if all(value is not None for value in partitions):
+            usage["partition-count"] = sum(partitions)
+
+        retention_hours = []
+        for stream in streams:
+            if state_upper(stream) in {"ACTIVE", "UPDATING"}:
+                response = read_usage_data(client.get_stream, stream.id)
+                retention_hours.append(response.data.retention_in_hours if response is not None else None)
+        usage["message-retention"] = peak_usage(retention_hours)
+
+    for name, operation in (
+        ("connect-harness-count", client.list_connect_harnesses),
+        ("stream-pool-count", client.list_stream_pools),
+    ):
+        resources = usage_inventory(operation, compartment_ids)
+        if resources is not None:
+            usage[name] = len(resources)
+    return usage
+
+
 def manual_usage_by_service(config, identity_client, tenancy_id, compartment_ids, service_name, signer=None):
     normalized = service_name.lower()
+    if normalized == "queue":
+        return get_queue_manual_usage(config, compartment_ids, signer) if compartment_ids else {}
+    if normalized == "streaming":
+        return get_streaming_manual_usage(config, compartment_ids, signer) if compartment_ids else {}
     if normalized == "identity":
         return get_identity_manual_usage(identity_client, tenancy_id, compartment_ids)
     if normalized == "certificates":
@@ -959,17 +1202,13 @@ def fetch_usage(
     manual_usage,
     usage_supported,
 ):
-    if limit_value.name in manual_usage:
-        return {
-            "used": manual_usage[limit_value.name],
-            "quota": None,
-        }
+    fallback = {"used": manual_usage.get(limit_value.name), "quota": None}
+    prefer_api = service_name.lower() in ("queue", "streaming")
+    if not prefer_api and limit_value.name in manual_usage:
+        return fallback
 
     if not usage_supported:
-        return {
-            "used": None,
-            "quota": None,
-        }
+        return fallback
 
     kwargs = {}
     if limit_value.availability_domain:
@@ -983,12 +1222,16 @@ def fetch_usage(
             **kwargs,
         ).data
     except oci.exceptions.ServiceError as exc:
-        if exc.status in (400, 404, 409):
-            return {
-                "used": None,
-                "quota": None,
-            }
+        if prefer_api or exc.status in (400, 404, 409):
+            return fallback
         raise
+    except oci.exceptions.BaseRequestException:
+        if prefer_api:
+            return fallback
+        raise
+
+    if availability.used is None and prefer_api:
+        return {"used": fallback["used"], "quota": availability.effective_quota_value}
 
     return {
         "used": availability.used,
@@ -1079,7 +1322,8 @@ SEMANTIC_SCOPE_OVERRIDES = {
     ("secrets", "max-versions-per-secret-count"): "PER_SECRET",
     ("secrets", "max-versions-scheduled-deletion-per-secret-count"): "PER_SECRET",
     ("identity", "statements-count"): "PER_POLICY",
-    ("identity", "policy-statements-per-compartment-hierarchy"): "PER_COMPARTMENT_HIERARCHY",
+    ("identity", POLICY_STATEMENTS_CHAIN_LIMIT): "PER_COMPARTMENT_HIERARCHY",
+    ("identity", POLICY_STATEMENTS_HIERARCHY_FALLBACK): "PER_COMPARTMENT_HIERARCHY",
     ("block-storage", "volumes-per-group"): "PER_VOLUME_GROUP",
 }
 
@@ -1092,10 +1336,25 @@ def display_scope(service_name, limit_value):
 
 
 def synthetic_limit_values(service_name, settings, existing_limit_names=None):
-    if service_name.lower() != "identity":
+    existing_limit_names = existing_limit_names or set()
+    normalized = service_name.lower()
+    documented_limits = DOCUMENTED_LIMITS_BY_SERVICE.get(normalized)
+    if documented_limits:
+        return [
+            SimpleNamespace(
+                name=name,
+                scope_type=scope,
+                availability_domain=None,
+                value=None,
+                documented_max=documented_max,
+            )
+            for name, scope, documented_max in documented_limits
+            if name not in existing_limit_names
+        ]
+
+    if normalized != "identity":
         return []
 
-    existing_limit_names = existing_limit_names or set()
     synthetic_rows = []
 
     if "dynamic-groups-count" not in existing_limit_names:
@@ -1107,10 +1366,10 @@ def synthetic_limit_values(service_name, settings, existing_limit_names=None):
                 value=settings["IDENTITY_DYNAMIC_GROUPS_LIMIT"],
             )
         )
-    if "policy-statements-per-compartment-hierarchy" not in existing_limit_names:
+    if existing_limit_names.isdisjoint({POLICY_STATEMENTS_CHAIN_LIMIT, POLICY_STATEMENTS_HIERARCHY_FALLBACK}):
         synthetic_rows.append(
             SimpleNamespace(
-                name="policy-statements-per-compartment-hierarchy",
+                name=POLICY_STATEMENTS_HIERARCHY_FALLBACK,
                 scope_type="GLOBAL",
                 availability_domain=None,
                 value=settings["IDENTITY_POLICY_STATEMENTS_PER_HIERARCHY_LIMIT"],
@@ -1125,15 +1384,27 @@ def output_row(region_name, service_name, limit_value, usage):
     quota = usage["quota"]
     effective_max = quota if quota is not None else limit_value.value
     limit_name = limit_value.name
+    max_display = getattr(limit_value, "documented_max", None)
+    used = usage["used"]
+    used_display = format_number(used)
+    usage_format = DOCUMENTED_USAGE_FORMATS.get((service_name.lower(), limit_name))
+    if max_display is None:
+        max_display = format_number(limit_value.value, limit_name)
+    elif usage_format is not None:
+        effective_max, unit, divisor = usage_format
+        if used is not None and unit:
+            scaled = used / divisor if divisor != 1 else used
+            value_text = f"{scaled:.2g}" if 0 < scaled < 0.01 else format_number(scaled)
+            used_display = f"{value_text} {unit}"
 
     return {
         "region": region_name,
         "service": service_name,
         "limit": limit_name,
         "scope": scope,
-        "max": format_number(limit_value.value, limit_name),
-        "used": format_number(usage["used"]),
-        "used_pct": percent_used(usage["used"], effective_max, limit_name),
+        "max": max_display,
+        "used": used_display,
+        "used_pct": percent_used(used, effective_max, limit_name),
     }
 
 
@@ -1272,7 +1543,7 @@ def main():
         region_config["region"] = region_name
         region_limits_client = create_client(oci.limits.LimitsClient, region_config, signer)
         identity_client = create_client(oci.identity.IdentityClient, region_config, signer)
-        compartment_ids = active_compartment_ids(identity_client, tenancy_id)
+        compartment_ids = read_usage_data(active_compartment_ids, identity_client, tenancy_id)
         manual_usage_cache = {}
 
         for service_name in services:
@@ -1295,11 +1566,14 @@ def main():
                 continue
 
             if service_name not in manual_usage_cache:
+                usage_compartments = compartment_ids
+                if usage_compartments is None and service_name.lower() not in ("queue", "streaming"):
+                    usage_compartments = [tenancy_id]
                 manual_usage_cache[service_name] = manual_usage_by_service(
                     region_config,
                     identity_client,
                     tenancy_id,
-                    compartment_ids,
+                    usage_compartments,
                     service_name,
                     signer,
                 )

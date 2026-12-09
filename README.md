@@ -239,6 +239,17 @@ The script adds manual usage collection for selected services, including:
 - `resource-scheduler`
 - `regions`
 - `container-engine`
+- `queue`
+- `streaming`
+
+### Queue and Streaming usage
+
+Inventory counts cover the selected region and accessible compartments. For per-queue and per-stream limits, `USED` shows the highest measured value for a single resource. Each row may refer to a different resource.
+
+- **Queue** reads configured timers, lists non-empty channels and consumer groups, and uses Queue statistics for approximate message counts and bytes. Ingress and egress show the highest one-minute average in the last 15 completed minutes when OCI Monitoring returns datapoints. These queries require `read metrics`, and consumer group counts require an OCI Python SDK that supports `QueueAdminClient.list_consumer_groups`.
+- **Streaming** uses resource inventory for partitions, stream pools, and connect harnesses, and reads configured retention per stream. OCI reports Streaming throughput at stream granularity, so per-partition rates show `N/A`.
+
+The Limits API supplies usage when available. Inventory provides a fallback. Values remain `N/A` when the required data or permissions are unavailable. Per-request fields, instantaneous rates and tenancy-wide Queue storage also show `N/A`.
 
 ## Identity note
 
@@ -249,7 +260,7 @@ The script adds synthetic Identity rows:
 
 `dynamic-groups-count` is calculated by listing dynamic groups in the tenancy and comparing the result to the configured value of `IDENTITY_DYNAMIC_GROUPS_LIMIT`, which defaults to `300`.
 
-`policy-statements-per-compartment-hierarchy` is calculated as the maximum cumulative number of policy statements along any existing compartment path, using the configured value of `IDENTITY_POLICY_STATEMENTS_PER_HIERARCHY_LIMIT`, which defaults to `500`.
+Policy statement usage is the maximum cumulative statement count along any compartment path. The script shows it on `policy-statements-per-compartment-chain-count` when OCI returns that limit. Otherwise it shows `policy-statements-per-compartment-hierarchy` with the configured value of `IDENTITY_POLICY_STATEMENTS_PER_HIERARCHY_LIMIT`, which defaults to `500`.
 
 ## Limitations
 
@@ -270,7 +281,7 @@ SERVICE            LIMIT                                            SCOPE       
 ------------------------------------------------------------------------------------------------------------------------------
 identity           free-domains-count                               GLOBAL                                 10            1    10.0%
 identity           policies-count                                   GLOBAL                                100           47    47.0%
-identity           policy-statements-per-compartment-hierarchy      PER_COMPARTMENT_HIERARCHY             500          220    44.0%
+identity           policy-statements-per-compartment-chain-count    PER_COMPARTMENT_HIERARCHY             550          220    40.0%
 identity           statements-count                                 PER_POLICY                             50           25    50.0%
 compartments       compartment-count                                REGION                              1,000            8     0.8%
 vcn                dhcp-option-count                                PER_VCN                               300            1     0.3%
