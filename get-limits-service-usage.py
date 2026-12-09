@@ -103,8 +103,16 @@ NOTIFICATIONS_FUNCTIONAL_LIMITS = (
     ("sms-delivery-rate", "PER_ENDPOINT", "6 msg/min"),
 )
 
+# https://docs.oracle.com/en-us/iaas/Content/kafka/concepts.htm
+KAFKA_FUNCTIONAL_LIMITS = (
+    ("brokers-per-tenancy", "PER_TENANCY", "150"),
+    ("storage-per-broker", "PER_BROKER", "16 TB"),
+    ("versions-per-cluster-config", "PER_CLUSTER_CONFIG", "10"),
+)
+
 DOCUMENTED_LIMITS_BY_SERVICE = {
     "notifications": NOTIFICATIONS_FUNCTIONAL_LIMITS,
+    "oci-kafka": KAFKA_FUNCTIONAL_LIMITS,
     "queue": QUEUE_FUNCTIONAL_LIMITS,
     "streaming": STREAMING_FUNCTIONAL_LIMITS,
 }
@@ -1324,6 +1332,7 @@ SEMANTIC_SCOPE_OVERRIDES = {
     ("identity", "statements-count"): "PER_POLICY",
     ("identity", POLICY_STATEMENTS_CHAIN_LIMIT): "PER_COMPARTMENT_HIERARCHY",
     ("identity", POLICY_STATEMENTS_HIERARCHY_FALLBACK): "PER_COMPARTMENT_HIERARCHY",
+    ("oci-kafka", "max-kafka-broker-count"): "PER_CLUSTER",
     ("block-storage", "volumes-per-group"): "PER_VOLUME_GROUP",
 }
 
