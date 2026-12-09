@@ -12,11 +12,14 @@ import argparse
 import csv
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import oci
+
+from oci_functional_limits import DOCUMENTATION_LOADERS
 
 DEFAULT_SCRIPT_SETTINGS = {
     "IDENTITY_DYNAMIC_GROUPS_LIMIT": 300,
@@ -26,109 +29,26 @@ DEFAULT_SCRIPT_SETTINGS = {
 POLICY_STATEMENTS_CHAIN_LIMIT = "policy-statements-per-compartment-chain-count"
 POLICY_STATEMENTS_HIERARCHY_FALLBACK = "policy-statements-per-compartment-hierarchy"
 
-# Functional maxima published in the Queue overview. The Limits API supplies
-# the tenancy's queues-max-count separately.
-# https://docs.oracle.com/en-us/iaas/Content/queue/overview.htm#limits
-QUEUE_FUNCTIONAL_LIMITS = (
-    ("channels-per-queue", "PER_QUEUE", "256"),
-    ("consumer-groups-per-queue", "PER_QUEUE", "10"),
-    ("put-messages-request-size", "PER_REQUEST", "512 KB"),
-    ("put-messages-request-count", "PER_REQUEST", "20"),
-    ("get-messages-response-size", "PER_RESPONSE", "2 MB"),
-    ("get-messages-response-count", "PER_RESPONSE", "20"),
-    ("message-size", "PER_MESSAGE", "256 KB"),
-    ("in-flight-messages-per-queue", "PER_QUEUE", "100,000"),
-    ("messages-per-queue", "PER_QUEUE", "Unlimited"),
-    ("message-retention", "PER_QUEUE", "7 days"),
-    ("message-visibility-timeout", "PER_MESSAGE_OR_QUEUE", "12 hours"),
-    ("concurrent-get-requests", "PER_QUEUE", "1,000 req/s"),
-    ("message-operations-rate", "PER_API_PER_QUEUE", "1,000 req/s"),
-    ("ingress-data-rate", "PER_QUEUE", "10 MB/s"),
-    ("egress-data-rate", "PER_QUEUE", "10 MB/s"),
-    ("polling-timeout", "PER_REQUEST_OR_QUEUE", "30 seconds"),
-    ("stomp-throughput", "PER_STOMP_CONNECTION", "10 MB/s"),
-    ("storage-per-tenancy", "PER_TENANCY", "20 GB"),
-    ("storage-per-queue", "PER_QUEUE", "2 GB"),
-)
-
-# Streaming caps and API rate defaults published by Oracle. The regional
-# partition-count comes from OCI, and the stream count depends on that quota.
-# https://docs.oracle.com/en-us/iaas/Content/Streaming/Concepts/streamingoverview_topic-Limits_on_Streaming_Resources.htm
-# https://docs.oracle.com/en-us/iaas/Content/General/service-limits/default.htm
-# https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/streaming/stream/message/put.html
-STREAMING_FUNCTIONAL_LIMITS = (
-    ("stream-pool-count", "PER_TENANCY", "Unlimited"),
-    ("connect-harness-count", "PER_TENANCY", "Unlimited"),
-    ("message-retention", "PER_STREAM", "7 days"),
-    ("consumer-groups-per-stream", "PER_STREAM", "50"),
-    ("message-size", "PER_MESSAGE", "1 MiB"),
-    ("put-messages-request-size", "PER_REQUEST", "1 MiB"),
-    ("partition-write-rate", "PER_PARTITION", "1 MB/s"),
-    ("partition-read-rate", "PER_PARTITION", "2 MB/s"),
-    ("get-requests-per-consumer-group", "PER_PARTITION_PER_GROUP", "5 req/s"),
-    ("get-requests-across-consumer-groups", "PER_PARTITION", "250 req/s"),
-    ("kafka-sasl-handshake-rate", "API_DEFAULT", "500 req/s"),
-    ("kafka-metadata-rate", "API_DEFAULT", "500 req/s"),
-    ("kafka-heartbeat-rate", "API_DEFAULT", "5 req/s"),
-    ("kafka-offset-fetch-rate", "API_DEFAULT", "10 req/s"),
-    ("kafka-offset-commit-rate", "API_DEFAULT", "10 req/s"),
-    ("consumer-heartbeat-rate", "API_DEFAULT", "5 req/s"),
-    ("stream-create-rate", "API_DEFAULT", "5 req/s"),
-    ("stream-get-list-rate", "API_DEFAULT", "5 req/s"),
-    ("stream-update-rate", "API_DEFAULT", "5 req/s"),
-    ("stream-delete-rate", "API_DEFAULT", "5 req/s"),
-    ("stream-pool-create-rate", "API_DEFAULT", "5 req/s"),
-    ("stream-pool-get-list-rate", "API_DEFAULT", "5 req/s"),
-    ("stream-pool-update-rate", "API_DEFAULT", "5 req/s"),
-    ("stream-pool-delete-rate", "API_DEFAULT", "5 req/s"),
-    ("create-cursor-rate", "API_DEFAULT", "5 req/s"),
-    ("get-group-rate", "API_DEFAULT", "5 req/s"),
-    ("update-group-rate", "API_DEFAULT", "5 req/s"),
-    ("consumer-commit-rate", "API_DEFAULT", "5 req/s"),
-    ("create-group-cursor-rate", "API_DEFAULT", "5 req/s"),
-    ("connect-harness-create-rate", "API_DEFAULT", "5 req/s"),
-    ("connect-harness-get-list-rate", "API_DEFAULT", "5 req/s"),
-    ("connect-harness-update-rate", "API_DEFAULT", "5 req/s"),
-    ("connect-harness-delete-rate", "API_DEFAULT", "5 req/s"),
-)
-
-# https://docs.oracle.com/en-us/iaas/Content/Notification/Concepts/notificationoverview.htm
-NOTIFICATIONS_FUNCTIONAL_LIMITS = (
-    ("publish-message-size", "PER_REQUEST", "64 KB"),
-    ("publish-message-rate", "PER_TOPIC", "60 msg/min"),
-    ("email-delivery-rate", "PER_ENDPOINT", "10 msg/min"),
-    ("http-delivery-rate", "PER_ENDPOINT", "60 msg/min"),
-    ("functions-delivery-rate", "PER_ENDPOINT", "60 msg/min"),
-    ("slack-delivery-rate", "PER_ENDPOINT", "60 msg/min"),
-    ("sms-delivery-rate", "PER_ENDPOINT", "6 msg/min"),
-)
-
-# https://docs.oracle.com/en-us/iaas/Content/kafka/concepts.htm
-KAFKA_FUNCTIONAL_LIMITS = (
-    ("brokers-per-tenancy", "PER_TENANCY", "150"),
-    ("storage-per-broker", "PER_BROKER", "16 TB"),
-    ("versions-per-cluster-config", "PER_CLUSTER_CONFIG", "10"),
-)
-
-DOCUMENTED_LIMITS_BY_SERVICE = {
-    "notifications": NOTIFICATIONS_FUNCTIONAL_LIMITS,
-    "oci-kafka": KAFKA_FUNCTIONAL_LIMITS,
-    "queue": QUEUE_FUNCTIONAL_LIMITS,
-    "streaming": STREAMING_FUNCTIONAL_LIMITS,
+# Units returned by the usage collectors. Percentage denominators come from
+# the same published value displayed in MAX.
+DOCUMENTED_USAGE_UNITS = {
+    ("queue", "channels-per-queue"): "count",
+    ("queue", "consumer-groups-per-queue"): "count",
+    ("queue", "in-flight-messages-per-queue"): "count",
+    ("queue", "message-retention"): "seconds",
+    ("queue", "message-visibility-timeout"): "seconds",
+    ("queue", "polling-timeout"): "seconds",
+    ("queue", "storage-per-queue"): "bytes",
+    ("queue", "ingress-data-rate"): "bytes/s",
+    ("queue", "egress-data-rate"): "bytes/s",
+    ("streaming", "message-retention"): "hours",
 }
 
-# Numeric caps in the units returned by the collector, with display conversions.
-DOCUMENTED_USAGE_FORMATS = {
-    ("queue", "channels-per-queue"): (256, "", 1),
-    ("queue", "consumer-groups-per-queue"): (10, "", 1),
-    ("queue", "in-flight-messages-per-queue"): (100_000, "", 1),
-    ("queue", "message-retention"): (7 * 86_400, "days", 86_400),
-    ("queue", "message-visibility-timeout"): (12 * 3_600, "hours", 3_600),
-    ("queue", "polling-timeout"): (30, "seconds", 1),
-    ("queue", "storage-per-queue"): (2_000_000_000, "GB", 1_000_000_000),
-    ("queue", "ingress-data-rate"): (10_000_000, "MB/s", 1_000_000),
-    ("queue", "egress-data-rate"): (10_000_000, "MB/s", 1_000_000),
-    ("streaming", "message-retention"): (7 * 24, "days", 24),
+TIME_IN_SECONDS = {"second": 1, "minute": 60, "hour": 3_600, "day": 86_400}
+SIZE_IN_BYTES = {
+    unit: base ** power
+    for base, units in ((1000, ("KB", "MB", "GB", "TB")), (1024, ("KiB", "MiB", "GiB", "TiB")))
+    for power, unit in enumerate(units, start=1)
 }
 
 
@@ -1344,10 +1264,25 @@ def display_scope(service_name, limit_value):
     )
 
 
-def synthetic_limit_values(service_name, settings, existing_limit_names=None):
+def load_documented_limits(services):
+    with ThreadPoolExecutor(max_workers=len(DOCUMENTATION_LOADERS)) as executor:
+        requests = {
+            service: executor.submit(loader)
+            for service, loader in DOCUMENTATION_LOADERS.items()
+            if service in services
+        }
+        limits_by_service = {}
+        for service, request in requests.items():
+            try:
+                limits_by_service[service] = request.result()
+            except (ValueError, KeyError, IndexError) as exc:
+                print(f"Could not load documented functional limits for {service}: {exc}", file=sys.stderr)
+    return limits_by_service
+
+
+def synthetic_limit_values(service_name, settings, existing_limit_names=None, documented_limits=()):
     existing_limit_names = existing_limit_names or set()
     normalized = service_name.lower()
-    documented_limits = DOCUMENTED_LIMITS_BY_SERVICE.get(normalized)
     if documented_limits:
         return [
             SimpleNamespace(
@@ -1388,6 +1323,26 @@ def synthetic_limit_values(service_name, settings, existing_limit_names=None):
     return synthetic_rows
 
 
+def documented_usage_scale(max_display, raw_unit):
+    amount, _, unit = max_display.partition(" ")
+    if raw_unit == "count" and not unit and amount.casefold() != "unlimited":
+        return float(amount.replace(",", "")), unit, 1
+
+    divisor = None
+    if raw_unit in ("seconds", "hours"):
+        divisor = TIME_IN_SECONDS.get(unit.lower().rstrip("s"))
+        if divisor is not None and raw_unit == "hours":
+            divisor /= TIME_IN_SECONDS["hour"]
+    elif raw_unit == "bytes":
+        divisor = SIZE_IN_BYTES.get(unit)
+    elif raw_unit == "bytes/s" and unit.endswith("/s"):
+        divisor = SIZE_IN_BYTES.get(unit[:-2])
+
+    if divisor is None:
+        return None, "", 1
+    return float(amount.replace(",", "")) * divisor, unit, divisor
+
+
 def output_row(region_name, service_name, limit_value, usage):
     scope = display_scope(service_name, limit_value)
     quota = usage["quota"]
@@ -1396,11 +1351,11 @@ def output_row(region_name, service_name, limit_value, usage):
     max_display = getattr(limit_value, "documented_max", None)
     used = usage["used"]
     used_display = format_number(used)
-    usage_format = DOCUMENTED_USAGE_FORMATS.get((service_name.lower(), limit_name))
+    raw_unit = DOCUMENTED_USAGE_UNITS.get((service_name.lower(), limit_name))
     if max_display is None:
         max_display = format_number(limit_value.value, limit_name)
-    elif usage_format is not None:
-        effective_max, unit, divisor = usage_format
+    elif raw_unit is not None:
+        effective_max, unit, divisor = documented_usage_scale(max_display, raw_unit)
         if used is not None and unit:
             scaled = used / divisor if divisor != 1 else used
             value_text = f"{scaled:.2g}" if 0 < scaled < 0.01 else format_number(scaled)
@@ -1527,6 +1482,7 @@ def main():
         print(str(exc), file=sys.stderr)
         return 1
 
+    documented_limits = load_documented_limits({name.lower() for name in services})
     show_region = len(regions) > 1
     if show_region:
         print("Regions: " + ", ".join(regions))
@@ -1568,6 +1524,7 @@ def main():
                         service_name,
                         settings,
                         existing_limit_names={item.name for item in limit_values},
+                        documented_limits=documented_limits.get(service_name.lower(), ()),
                     )
                 )
             except Exception as exc:
